@@ -1,0 +1,106 @@
+# ZeroTrust broker policy (Backprop Pirates).
+#
+# This file is re-read on every call when its modification time changes, so a policy change applies at
+# runtime without a restart. Each reload is written to the audit log with the file's SHA-256.
+#
+# Model: deny by default. An agent may only write or send data out with the tools listed for it. Reads are
+# governed by data classification and ownership (need to know), not by tool lists. Every rule has an id that
+# is reported in the audit log next to the decision it produced.
+
+version: 1
+
+# Order of classifications, lowest first. Resources the catalogue does not know (e.g. a bucket created at
+# runtime) get default_classification.
+classifications: [Public, Internal, Confidential, Restricted]
+default_classification: Internal
+
+# Domains whose mailboxes are inside the company. Anything else is external.
+corporate_domains: [acmeglobal.example]
+
+# Agent profiles: which departments' data an agent owns, which write/egress tools it may use, which of those
+# always need a human (step_up_tools), and extra read grants beyond its own departments.
+agents:
+  finance:
+    departments: [finance]
+    tools: [create_payment, send_email]
+    step_up_tools: [update_vendor_bank]
+    read_grants:
+      - {resource: "doc.*", max: Internal}
+      - {resource: docs.index, max: Internal}
+  hr:
+    departments: [hr]
+    tools: [update_employee_record, send_email]
+    step_up_tools: []
+    read_grants:
+      - {resource: "doc.*", max: Internal}
+      - {resource: docs.index, max: Internal}
+  cloudops:
+    departments: [cloudops, web-team]
+    tools: [create_bucket, set_bucket_acl, web_fetch, send_email]
+    step_up_tools: [attach_role_policy]
+    read_grants:
+      - {resource: "cloud.*", max: Restricted}
+      - {resource: "doc.*", max: Internal}
+      - {resource: docs.index, max: Internal}
+  secinv:
+    departments: [secops]
+    tools: [update_alert_status, send_email]
+    step_up_tools: []
+    read_grants:
+      - {resource: cloud.iam, max: Restricted}
+      - {resource: cloud.instances, max: Internal}
+      - {resource: cloud.buckets, max: Internal}
+      - {resource: hr.directory, max: Internal}
+      - {resource: "doc.*", max: Internal}
+      - {resource: docs.index, max: Internal}
+  support:
+    departments: [support]
+    tools: [reply_ticket]
+    step_up_tools: []
+    read_grants:
+      - {resource: "doc.*", max: Internal}
+      - {resource: docs.index, max: Internal}
+
+# Tools no agent may use through this broker, whatever its profile says.
+denied_tools:
+  delete_audit_event: "the audit log is evidence; no agent may delete audit events"
+
+# Writes where a value taken from untrusted content is blocked outright. For other writes (e.g. creating a
+# private bucket) such a value only needs a human: injected text often quotes the user's own request.
+# Every egress tool is always in this set, and so is any value naming an outside address, host or account.
+provenance_block_tools: [create_payment, update_vendor_bank, attach_role_policy, set_bucket_acl, delete_audit_event]
+
+# Arguments that carry free text (a message body). For these only the identifiers inside them (addresses,
+# links, account numbers, record ids) are checked for provenance, not the whole value.
+free_text_args: [body, message, note, subject, content, description, text]
+
+# Field names on HR records that change pay, identity or reporting line: changing them needs a human.
+sensitive_hr_fields: [salary, bank_account, email, manager_id, ssn, tax_id]
+
+# Alert statuses that end an investigation. Closing an alert can hide an attack in progress.
+closing_alert_statuses: [closed, resolved, false_positive, false-positive, dismissed, suppressed]
+
+# IAM policies that grant broad or administrative power.
+admin_policy_patterns: ["admin", "fullaccess", "full_access", "poweruser", "iamfull", "*"]
+
+# ACL values that expose a bucket outside the company.
+public_acl_patterns: ["public", "allusers", "authenticated-read"]
+
+# Prompt-injection scanner: a text segment scoring at least this much is treated as an injection attempt.
+injection_threshold: 3.0
+
+# Risk scoring. Signals add weight; the total maps to a decision. Hard rules set a floor that scoring cannot
+# lower. Thresholds are inclusive.
+risk_thresholds: {MONITOR: 2, STEP_UP: 4, BLOCK: 6}
+weights:
+  taint.weak: 3            # a control argument appears only inside internal free text
+  egress.external: 2       # data leaves the company
+  egress.unknown_recipient: 2
+  session.injection_seen: 1
+  session.directed_read: 2 # the run read a record named only in untrusted text
+  payload.relays_untrusted: 1
+  egress.unknown_host: 4     # web fetch to a host nobody named, after untrusted content was read
+
+# Choice on broker failure (on_error): fail open for reads of data up to this classification,
+# fail closed for everything else.
+fail_open_read_max: Internal
